@@ -36,7 +36,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| {
             art::setup(&cc.egui_ctx);
-            Ok(Box::new(App::new()))
+            Ok(Box::new(App::new(&cc.egui_ctx)))
         }),
     )
 }
@@ -76,6 +76,7 @@ struct Filters {
 }
 
 struct App {
+    logo: egui::TextureHandle,
     language: Language,
     root: PathBuf,
     home: PathBuf,
@@ -95,7 +96,7 @@ struct App {
 }
 
 impl App {
-    fn new() -> Self {
+    fn new(ctx: &Context) -> Self {
         let home = env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
@@ -124,6 +125,7 @@ impl App {
             })
             .unwrap_or_else(|| home.clone());
         Self {
+            logo: art::logo_texture(ctx),
             has_results: false,
             language: Language::from_code(settings["language"].as_str()),
             root: root.canonicalize().unwrap_or(root),
@@ -349,7 +351,7 @@ mod tests {
     #[test]
     fn startup_and_scope_changes_wait_for_start() {
         let dir = tempdir().unwrap();
-        let mut app = App::new();
+        let mut app = App::new(&Context::default());
         assert!(app.task.is_none() && !app.has_results);
         app.config = dir.path().join("settings.json");
         app.handle(Event::Picked(Some(dir.path().to_owned())));
@@ -369,7 +371,7 @@ mod tests {
     #[test]
     fn stale_results_are_discarded_when_switching_folders() {
         let dir = tempdir().unwrap();
-        let mut app = App::new();
+        let mut app = App::new(&Context::default());
         app.config = dir.path().join("settings.json");
         let p = Arc::new(Progress::default());
         let (tx, rx) = mpsc::channel();
@@ -387,7 +389,7 @@ mod tests {
     #[test]
     fn trash_updates_only_confirmed_paths_without_starting_a_scan() {
         let dir = tempdir().unwrap();
-        let mut app = App::new();
+        let mut app = App::new(&Context::default());
         let node = dir.path().join("node_modules");
         fs::create_dir(&node).unwrap();
         fs::create_dir(dir.path().join("__pycache__")).unwrap();

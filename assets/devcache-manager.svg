@@ -1,9 +1,36 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-  <rect x="4" y="4" width="120" height="120" rx="28" fill="#171421"/>
-  <g stroke="#171421" stroke-width="5" stroke-linejoin="round">
-    <path d="M64 64 115 89 64 114 13 89Z" fill="#7433dc"/>
-    <path d="M64 39 115 64 64 89 13 64Z" fill="#9b58ff"/>
-    <path d="M64 14 115 39 64 64 13 39Z" fill="#c395ff"/>
-  </g>
-  <path d="M53 32 41 39 53 46 M69 29 59 49 M75 32 87 39 75 46" fill="none" stroke="#29154b" stroke-width="4" stroke-linejoin="round"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-labelledby="name">
+  <title id="name">DevCache Manager</title>
+  <defs>
+    <radialGradient id="tile" cx=".28" cy=".08" r="1.05">
+      <stop stop-color="#39284e"/>
+      <stop offset=".62" stop-color="#191324"/>
+      <stop offset="1" stop-color="#100e19"/>
+    </radialGradient>
+    <linearGradient id="rim" x2=".3" y2="1">
+      <stop stop-color="#695486"/>
+      <stop offset="1" stop-color="#2a233e"/>
+    </linearGradient>
+    <linearGradient id="base">
+      <stop stop-color="#814cf6"/>
+      <stop offset=".49" stop-color="#6731be"/>
+      <stop offset=".51" stop-color="#49219a"/>
+      <stop offset="1" stop-color="#7940ec"/>
+    </linearGradient>
+    <linearGradient id="middle">
+      <stop stop-color="#b481ff"/>
+      <stop offset=".49" stop-color="#9856ff"/>
+      <stop offset=".51" stop-color="#7334dd"/>
+      <stop offset="1" stop-color="#a464ff"/>
+    </linearGradient>
+    <linearGradient id="lid" x1=".2" y1=".1" x2=".76" y2=".93">
+      <stop stop-color="#cea3ff"/>
+      <stop offset=".52" stop-color="#9c5aff"/>
+      <stop offset="1" stop-color="#7033ef"/>
+    </linearGradient>
+    <path id="layer" d="M37 134Q29 129 38 124L53 116 118 150Q128 155 138 150L203 116 218 124Q227 129 219 134L139 177Q128 183 117 177Z"/>
+  </defs>
+  <rect x="4" y="4" width="248" height="248" rx="59" fill="url(#tile)" stroke="url(#rim)" stroke-width="3"/>
+  <use href="#layer" y="40" fill="url(#base)"/>
+  <use href="#layer" fill="url(#middle)"/>
+  <path d="M38 84 117 42Q128 36 139 42L218 84Q227 89 219 94L139 137Q128 143 117 137L37 94Q29 89 38 84Z" fill="url(#lid)" stroke="#d3a9ff" stroke-width="2.5"/>
 </svg>

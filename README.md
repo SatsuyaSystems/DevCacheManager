@@ -1,4 +1,8 @@
-# DevCache Manager
+<p align="center">
+  <img src="assets/devcache-manager.svg" alt="DevCache Manager logo" width="116">
+</p>
+
+<h1 align="center">DevCache Manager</h1>
 
 Find out which development projects take up the most space on your Linux machine. DevCache Manager shows the size of each cache or build folder, when its project last changed, and how much space you could reclaim.
 
@@ -13,7 +17,7 @@ Download one of the **x86-64** builds from [Releases](https://github.com/Satsuya
 **Ubuntu and Debian** — Download the `.deb` file and run the following command from your download directory. The package adds a desktop menu entry.
 
 ```sh
-sudo apt install ./devcache-manager_0.1.1_amd64.deb
+sudo apt install ./devcache-manager_0.1.2_amd64.deb
 ```
 
 **Standalone executable** — Download `devcache-manager` and run it as your regular user.
@@ -82,6 +86,14 @@ cargo clippy --release --locked --all-targets -- -D warnings
 ```
 
 To build the Debian package, install `dpkg` and `binutils`, then run `packaging/build-deb.sh`. The [Linux build workflow](.github/workflows/linux.yml) also generates SHA-256 checksums for both downloads.
+
+## App icon
+
+The desktop launcher and README use [the SVG logo](assets/devcache-manager.svg). The app embeds the [PNG export](assets/devcache-manager.png) in its title bar and window icon. To regenerate it after changing the SVG, run the following command with librsvg installed.
+
+```sh
+rsvg-convert -w 256 -h 256 assets/devcache-manager.svg -o assets/devcache-manager.png
+```
 
 ## Credits
 

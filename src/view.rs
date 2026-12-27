@@ -129,8 +129,13 @@ impl App {
         let busy = matches!(self.task, Some((Task::Trash | Task::Pick, _)));
         let folder = box_at(end - 469., mid - 20., 257., 40.);
         crate::window::titlebar(ui, r, if setup { end - 40. } else { folder.left() }, l);
-        logo(p, pos2(r.left() + 18., mid));
-        let brand = txt(p, pos2(r.left() + 49., mid), "DevCache", 22., true, FG);
+        p.image(
+            self.logo.id(),
+            Rect::from_center_size(pos2(r.left() + 20., mid), vec2(44., 44.)),
+            Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+            Color32::WHITE,
+        );
+        let brand = txt(p, pos2(r.left() + 53., mid), "DevCache", 22., true, FG);
         txt(p, pos2(brand.max.x + 5., mid), "Manager", 22., true, ACCENT);
         p.hline(
             1.0..=ui.max_rect().right() - 1.,

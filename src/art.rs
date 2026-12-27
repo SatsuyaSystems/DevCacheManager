@@ -158,41 +158,19 @@ impl Kind {
     }
 }
 
-pub fn logo(p: &Painter, at: Pos2) {
-    for i in (0..3).rev() {
-        let y = at.y - 8. + 8. * i as f32;
-        let points =
-            [(0., -9.), (18., 0.), (0., 9.), (-18., 0.)].map(|(x, dy)| pos2(at.x + x, y + dy));
-        p.add(Shape::convex_polygon(
-            points.to_vec(),
-            [c(0xc395ff), c(0x9e62ff), c(0x7233da)][i],
-            Stroke::new(1.8_f32, BG),
-        ));
-    }
+pub fn app_icon() -> egui::IconData {
+    eframe::icon_data::from_png_bytes(include_bytes!("../assets/devcache-manager.png"))
+        .expect("embedded app icon must be a valid PNG")
 }
 
-pub fn app_icon() -> egui::IconData {
-    let mut rgba = Vec::new();
-    for y in 0..128_i32 {
-        for x in 0..128_i32 {
-            let mut color = Color32::TRANSPARENT;
-            for (dy, tint) in [(90, 0x7433dc), (64, 0x9b58ff), (38, 0xc395ff)] {
-                let r = (x - 64).abs() + 2 * (y - dy).abs();
-                if r < 67 {
-                    color = Color32::TRANSPARENT;
-                }
-                if r < 59 {
-                    color = c(tint);
-                }
-            }
-            rgba.extend(color.to_array());
-        }
-    }
-    egui::IconData {
-        rgba,
-        width: 128,
-        height: 128,
-    }
+pub fn logo_texture(ctx: &Context) -> TextureHandle {
+    let icon = app_icon();
+    let size = [icon.width as usize, icon.height as usize];
+    ctx.load_texture(
+        "devcache-manager",
+        ColorImage::from_rgba_unmultiplied(size, &icon.rgba),
+        TextureOptions::LINEAR,
+    )
 }
 
 pub fn donut(p: &Painter, at: Pos2, totals: &[u64; 5], count: usize, label: &str) {
