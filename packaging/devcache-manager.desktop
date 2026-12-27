@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=DevCache Manager
+Comment=Find large development caches and inactive projects
+Comment[de]=Große Entwicklungs-Caches und inaktive Projekte finden
+Exec=devcache-manager
+Icon=devcache-manager
+Terminal=false
+Categories=Development;
+Keywords=cache;disk;storage;build;Rust;Python;Node;
+Keywords[de]=Cache;Speicher;Festplatte;Build;Rust;Python;Node;
+StartupWMClass=devcache-manager
