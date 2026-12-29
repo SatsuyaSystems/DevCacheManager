@@ -1,15 +1,20 @@
 mod art;
 mod language;
-use language::Language;
+mod preferences;
+mod safety;
 mod scan;
+mod treemap;
 mod view;
 mod window;
 
 use eframe::egui::{self, Context};
+use language::Language;
+use preferences::Preferences;
+use safety::Risk;
 use scan::{Entry, Kind, Progress, Report};
 use std::{
     collections::HashSet,
-    env, fs,
+    env,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -46,20 +51,30 @@ enum Sort {
     Project,
     Category,
     Activity,
+    Risk,
     Size,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Dialog {
     Settings,
+    Folders,
+    Protected,
     Review,
     Problems,
     Detail(usize),
     Help,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pick {
+    Add,
+    Replace(usize),
+    Protect,
+}
+
 enum Event {
     Scanned(Report),
-    Picked(Option<PathBuf>),
+    Picked(Pick, Vec<PathBuf>),
     Trashed(Vec<PathBuf>, Vec<String>),
 }
 enum Task {
@@ -73,12 +88,17 @@ struct Filters {
     search: String,
     category: Option<Kind>,
     age: u64,
+    risk: Option<Risk>,
 }
 
 struct App {
     logo: egui::TextureHandle,
     language: Language,
-    root: PathBuf,
+    roots: Vec<PathBuf>,
+    protected: Vec<PathBuf>,
+    saved_protection: Vec<PathBuf>,
+    config_error: Option<String>,
+    show_map: bool,
     home: PathBuf,
     config: PathBuf,
     caches: bool,
@@ -104,34 +124,37 @@ impl App {
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".config"))
             .join("devcache-manager/settings.json");
-        let settings: serde_json::Value = fs::read(&config)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
-        let given = env::args_os().nth(1).map(PathBuf::from);
-        let caches = given.is_none() && settings["caches"].as_bool().unwrap_or(true);
-        let root = given
-            .or_else(|| {
-                settings["root"]
-                    .as_str()
-                    .map(PathBuf::from)
-                    .filter(|p| p.is_dir())
-            })
-            .or_else(|| {
-                ["dev", "Projects", "Projekte", "Code", "src"]
-                    .iter()
-                    .map(|d| home.join(d))
-                    .find(|p| p.is_dir())
-            })
-            .unwrap_or_else(|| home.clone());
+        let given = env::args_os().skip(1).map(PathBuf::from).collect();
+        Self::with_paths(ctx, home, config, given)
+    }
+    fn with_paths(ctx: &Context, home: PathBuf, config: PathBuf, given: Vec<PathBuf>) -> Self {
+        let (settings, config_error) = match Preferences::load(&config, &home, given) {
+            Ok(p) => (p, None),
+            Err(e) => (
+                Preferences {
+                    language: Language::English,
+                    roots: vec![home.clone()],
+                    protected: vec![],
+                    caches: false,
+                },
+                Some(format!(
+                    "Cannot read {} ({e}). Cleanup and saving are disabled.",
+                    config.display()
+                )),
+            ),
+        };
         Self {
             logo: art::logo_texture(ctx),
             has_results: false,
-            language: Language::from_code(settings["language"].as_str()),
-            root: root.canonicalize().unwrap_or(root),
+            language: settings.language,
+            roots: settings.roots,
+            saved_protection: settings.protected.clone(),
+            protected: settings.protected,
+            config_error,
+            show_map: false,
             home,
             config,
-            caches,
+            caches: settings.caches,
             report: Report::default(),
             selected: HashSet::new(),
             filters: Filters::default(),
@@ -145,10 +168,17 @@ impl App {
         }
     }
     fn save_settings(&mut self) {
-        let data = serde_json::json!({"language": self.language.code(), "root": self.root.to_str(), "caches": self.caches});
-        if let Err(e) = fs::create_dir_all(self.config.parent().unwrap())
-            .and_then(|_| fs::write(&self.config, data.to_string()))
-        {
+        if self.config_error.is_some() {
+            return;
+        }
+        let prefs = Preferences {
+            language: self.language,
+            roots: self.roots.clone(),
+            protected: self.protected.clone(),
+            caches: self.caches,
+        };
+        if let Err(e) = prefs.save(&self.config, &self.saved_protection) {
+            self.notice.clear();
             self.errors.push(format!(
                 "{} ({e})",
                 self.language.t(
@@ -156,6 +186,8 @@ impl App {
                     "Einstellungen konnten nicht gespeichert werden"
                 )
             ));
+        } else {
+            self.saved_protection = prefs.protected;
         }
     }
     fn run(&mut self, task: Task, work: impl FnOnce() -> Event + Send + 'static) {
@@ -175,12 +207,18 @@ impl App {
             language: self.language,
             ..Progress::default()
         });
-        let root = self.root.clone();
+        let roots = self.roots.clone();
+        let protected = self.protected.clone();
         let home = self.caches.then(|| self.home.clone());
         self.selected.clear();
         self.reset_scroll = true;
         self.run(Task::Scan(progress.clone()), move || {
-            Event::Scanned(scan::scan(&root, home.as_deref(), &progress))
+            Event::Scanned(scan::scan_many(
+                &roots,
+                home.as_deref(),
+                &protected,
+                &progress,
+            ))
         });
     }
     fn cancel_scan(&mut self) {
@@ -203,31 +241,116 @@ impl App {
         self.save_settings();
     }
 
-    fn choose_root(&mut self) {
+    fn pick(&mut self, mode: Pick) {
         self.cancel_scan();
         if self.task.is_some() {
             return;
         }
-        let current = self.root.clone();
+        let current = match mode {
+            Pick::Replace(i) => &self.roots[i],
+            _ => &self.roots[0],
+        }
+        .clone();
         let language = self.language;
         self.run(Task::Pick, move || {
-            Event::Picked(
-                rfd::FileDialog::new()
-                    .set_title(language.t("Select project folder", "Projektordner auswählen"))
-                    .set_directory(current)
-                    .pick_folder(),
-            )
+            let title = match mode {
+                Pick::Protect => language.t("Protect folders", "Ordner schützen"),
+                Pick::Add => language.t("Add project folders", "Projektordner hinzufügen"),
+                Pick::Replace(_) => language.t("Select project folder", "Projektordner auswählen"),
+            };
+            let picker = rfd::FileDialog::new()
+                .set_title(title)
+                .set_directory(current);
+            let paths = match mode {
+                Pick::Replace(_) => picker.pick_folder().into_iter().collect(),
+                _ => picker.pick_folders().unwrap_or_default(),
+            };
+            Event::Picked(mode, paths)
         });
     }
+
+    fn remove_root(&mut self, index: usize) {
+        if self.roots.len() > 1 && index < self.roots.len() {
+            self.roots.remove(index);
+            self.reset_scope();
+        }
+    }
+
+    fn protect(&mut self, paths: Vec<PathBuf>) {
+        self.cancel_scan();
+        for path in preferences::normalize(paths) {
+            if !self.protected.contains(&path) {
+                self.protected.push(path);
+            }
+        }
+        self.selected.clear();
+        self.reset_scroll = true;
+        self.report
+            .entries
+            .retain(|e| !scan::protected_path(&e.path, &self.protected));
+        self.notice = self
+            .language
+            .t("Protection updated", "Schutz aktualisiert")
+            .into();
+        self.save_settings();
+    }
+
+    fn picked(&mut self, mode: Pick, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        match mode {
+            Pick::Protect => {
+                self.protect(paths);
+                self.dialog = Some(Dialog::Protected);
+                return;
+            }
+            Pick::Replace(i) => self.roots[i] = paths.into_iter().next().unwrap(),
+            Pick::Add => self.roots.extend(paths),
+        }
+        self.roots = preferences::normalize(std::mem::take(&mut self.roots));
+        self.reset_scope();
+    }
+
+    fn can_select(&self, index: usize) -> bool {
+        self.config_error.is_none()
+            && self.report.entries.get(index).is_some_and(|e| {
+                !e.git.blocked() && !scan::protected_path(&e.path, &self.protected)
+            })
+    }
     fn clean(&mut self) {
+        if self.task.is_some()
+            || self.selected.is_empty()
+            || self.selected.iter().any(|&i| !self.can_select(i))
+        {
+            return;
+        }
+        let mut protected = self.protected.clone();
+        let config = self.config.clone();
         let entries: Vec<_> = self.selected_entries().cloned().collect();
         self.selected.clear();
         let language = self.language;
         self.run(Task::Trash, move || {
             let mut errors = Vec::new();
             let mut moved = Vec::new();
+            // A second instance may have protected a folder after this scan.
+            match preferences::saved_protection(&config) {
+                Ok(extra) => protected.extend(extra),
+                Err(err) => {
+                    return Event::Trashed(
+                        moved,
+                        vec![format!(
+                            "{} ({err})",
+                            language.t(
+                                "Cannot verify protected folders",
+                                "Geschützte Ordner konnten nicht geprüft werden"
+                            )
+                        )],
+                    );
+                }
+            }
             for e in entries {
-                match e.trash(language) {
+                match e.trash(language, &protected) {
                     Ok(()) => moved.push(e.path),
                     Err(err) => errors.push(format!("{} — {err}", e.path.display())),
                 }
@@ -262,11 +385,7 @@ impl App {
                 self.has_results = true;
                 self.report = report;
             }
-            Event::Picked(Some(path)) => {
-                self.root = path.canonicalize().unwrap_or(path);
-                self.reset_scope();
-            }
-            Event::Picked(None) => {}
+            Event::Picked(mode, paths) => self.picked(mode, paths),
             Event::Trashed(moved, errors) => {
                 let count = moved.len();
                 let moved: HashSet<_> = moved.into_iter().collect();
@@ -300,6 +419,7 @@ impl App {
             .enumerate()
             .filter(|(_, e)| {
                 self.filters.category.is_none_or(|k| e.kind == k)
+                    && self.filters.risk.is_none_or(|risk| e.risk() == risk)
                     && e.days() >= self.filters.age
                     && (search.is_empty()
                         || e.path.to_string_lossy().to_lowercase().contains(&search)
@@ -315,6 +435,7 @@ impl App {
         ids.sort_unstable_by(|&a, &b| {
             let (a, b) = (&entries[a], &entries[b]);
             let order = match self.sort {
+                Sort::Risk => a.risk().cmp(&b.risk()),
                 Sort::Size => a.bytes().cmp(&b.bytes()),
                 Sort::Project => a.title.cmp(&b.title),
                 Sort::Activity => a.active.cmp(&b.active),
@@ -346,16 +467,25 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use tempfile::tempdir;
+
+    fn app(dir: &Path) -> App {
+        App::with_paths(
+            &Context::default(),
+            dir.to_owned(),
+            dir.join("settings.json"),
+            vec![dir.to_owned()],
+        )
+    }
 
     #[test]
     fn startup_and_scope_changes_wait_for_start() {
         let dir = tempdir().unwrap();
-        let mut app = App::new(&Context::default());
+        let mut app = app(dir.path());
         assert!(app.task.is_none() && !app.has_results);
-        app.config = dir.path().join("settings.json");
-        app.handle(Event::Picked(Some(dir.path().to_owned())));
-        assert_eq!(app.root, dir.path());
+        app.handle(Event::Picked(Pick::Replace(0), vec![dir.path().to_owned()]));
+        assert_eq!(app.roots, vec![dir.path()]);
         assert!(app.task.is_none() && !app.has_results);
         app.caches = false;
         app.reset_scope();
@@ -369,10 +499,60 @@ mod tests {
     }
 
     #[test]
+    fn multi_folder_selection_and_protection_survive_restart_without_scanning() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        let dev = home.join("dev");
+        let work = home.join("work");
+        let config = home.join("settings.json");
+        fs::create_dir_all(dev.join("example/node_modules")).unwrap();
+        fs::create_dir_all(work.join("other/__pycache__")).unwrap();
+        let mut app = app(home);
+        app.handle(Event::Picked(Pick::Replace(0), vec![dev.clone()]));
+        app.handle(Event::Picked(Pick::Add, vec![work.clone(), dev.clone()]));
+        assert_eq!(app.roots, [dev.clone(), work.clone()]);
+        assert!(app.task.is_none());
+        app.start_scan();
+        let (_, rx) = app.task.take().unwrap();
+        app.handle(rx.recv_timeout(Duration::from_secs(3)).unwrap());
+        assert_eq!(app.report.entries.len(), 2);
+        app.selected.extend([0, 1]);
+        app.protect(vec![dev.join("example")]);
+        assert!(app.selected.is_empty());
+        assert_eq!(app.report.entries.len(), 1);
+        assert_eq!(app.report.entries[0].path, work.join("other/__pycache__"));
+        let mut next = App::with_paths(&Context::default(), home.to_owned(), config, vec![]);
+        assert!(next.task.is_none() && !next.has_results);
+        assert_eq!(next.protected, [dev.join("example")]);
+        assert_eq!(next.roots, [dev, work.clone()]);
+        next.remove_root(0);
+        next.remove_root(0);
+        assert_eq!(next.roots, [work]);
+        assert!(next.task.is_none());
+    }
+
+    #[test]
+    fn a_git_lock_applies_even_when_selection_bypasses_the_ui() {
+        let dir = tempdir().unwrap();
+        let mut app = app(dir.path());
+        fs::create_dir(dir.path().join("node_modules")).unwrap();
+        fs::create_dir(dir.path().join("__pycache__")).unwrap();
+        let mut report = scan::scan(dir.path(), None, &Progress::default());
+        report.entries[0].git = safety::GitStatus::Tracked;
+        app.handle(Event::Scanned(report));
+        app.filters.risk = Some(Risk::High);
+        assert_eq!(app.visible(), [0]);
+        assert!(!app.can_select(0));
+        assert!(app.can_select(1));
+        app.selected.extend([0, 1]);
+        app.clean();
+        assert!(app.task.is_none());
+    }
+
+    #[test]
     fn stale_results_are_discarded_when_switching_folders() {
         let dir = tempdir().unwrap();
-        let mut app = App::new(&Context::default());
-        app.config = dir.path().join("settings.json");
+        let mut app = app(dir.path());
         let p = Arc::new(Progress::default());
         let (tx, rx) = mpsc::channel();
         app.task = Some((Task::Scan(p.clone()), rx));
@@ -380,16 +560,16 @@ mod tests {
         app.cancel_scan();
         assert!(p.stop.load(Relaxed));
         assert!(tx.send(Event::Scanned(Report::default())).is_err());
-        app.handle(Event::Picked(Some(dir.path().to_owned())));
+        app.handle(Event::Picked(Pick::Replace(0), vec![dir.path().to_owned()]));
         app.poll(&Context::default());
         assert!(app.task.is_none() && !app.has_results);
-        assert_eq!(app.root, dir.path());
+        assert_eq!(app.roots, vec![dir.path()]);
     }
 
     #[test]
     fn trash_updates_only_confirmed_paths_without_starting_a_scan() {
         let dir = tempdir().unwrap();
-        let mut app = App::new(&Context::default());
+        let mut app = app(dir.path());
         let node = dir.path().join("node_modules");
         fs::create_dir(&node).unwrap();
         fs::create_dir(dir.path().join("__pycache__")).unwrap();

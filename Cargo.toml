@@ -1,6 +1,6 @@
 [package]
 name = "devcache-manager"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
 description = "Find large development caches and inactive projects on Linux"
 repository = "https://github.com/SatsuyaSystems/DevCacheManager"
@@ -13,8 +13,6 @@ rustix = { version = "1", features = ["fs"] }
 serde_json = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 egui-phosphor = "0.11"
-
-[dev-dependencies]
 tempfile = "3"
 
 [profile.dev]

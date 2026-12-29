@@ -5,7 +5,7 @@ cargo build --release --locked
 name=devcache-manager
 version=$(awk -F '"' '/^version = /{print $2; exit}' Cargo.toml)
 arch=$(dpkg --print-architecture)
-bin="target/release/$name"
+bin="${CARGO_TARGET_DIR:-target}/release/$name"
 install -m 755 "$bin" "$name"
 stage=$(mktemp -d)
 chmod 755 "$stage"
@@ -24,7 +24,7 @@ Architecture: $arch
 Maintainer: DevCache Manager <devcache-manager@localhost>
 Section: utils
 Priority: optional
-Depends: libc6 (>= $glibc), libgcc-s1, libgl1, libegl1, libxkbcommon0, libwayland-client0 | libx11-6, libglib2.0-bin, xdg-utils
+Depends: git, libc6 (>= $glibc), libgcc-s1, libgl1, libegl1, libxkbcommon0, libwayland-client0 | libx11-6, libglib2.0-bin, xdg-utils
 Recommends: xdg-desktop-portal
 Description: Inspect project caches and build artifacts
  Find inactive development projects, review disk usage and move selected

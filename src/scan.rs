@@ -1,6 +1,9 @@
-use crate::language::Language;
+use crate::{
+    language::Language,
+    safety::{GitStatus, git_status},
+};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::{self, Metadata},
     io,
     os::unix::fs::MetadataExt,
@@ -61,6 +64,7 @@ pub struct Entry {
     pub project: PathBuf,
     pub title: String,
     pub kind: Kind,
+    pub git: GitStatus,
     pub active: SystemTime,
     pub tmpfs: Option<bool>,
     size: Measurement,
@@ -92,8 +96,26 @@ impl Entry {
         Ok(())
     }
 
-    pub fn trash(&self, language: Language) -> io::Result<()> {
+    fn validate_cleanup(&self, language: Language, protected: &[PathBuf]) -> io::Result<()> {
+        if protected_path(&self.path, &protection_paths(protected)) {
+            return Err(io::Error::other(language.t(
+                "This folder overlaps a protected project.",
+                "Dieser Ordner überschneidet sich mit einem geschützten Projekt.",
+            )));
+        }
         self.validate(language)?;
+        // Staging files can change Git's index without changing this directory.
+        if self.git.blocked() || git_status(&self.path).blocked() {
+            return Err(io::Error::other(language.t(
+                "Git protection blocked cleanup. Check tracked files and scan again.",
+                "Git-Schutz verhindert die Bereinigung. Versionierte Dateien prüfen und erneut scannen.",
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn trash(&self, language: Language, protected: &[PathBuf]) -> io::Result<()> {
+        self.validate_cleanup(language, protected)?;
         let output = Command::new("gio")
             .arg("trash")
             .arg(&self.path)
@@ -270,88 +292,185 @@ fn temp_storage(path: &Path) -> Option<bool> {
         .then(|| rustix::fs::statfs(path).is_ok_and(|s| s.f_type == 0x0102_1994))
 }
 
-pub fn scan(root: &Path, cache_home: Option<&Path>, progress: &Progress) -> Report {
-    let mut report = Report::default();
-    let mut projects: HashMap<PathBuf, SystemTime> = HashMap::new();
-    let mut candidates = Vec::new();
-    let mut pending = vec![(root.to_owned(), None::<PathBuf>)];
-    let mut seen = HashSet::new();
-    let device = root.symlink_metadata().map(|m| m.dev()).ok();
-    while let Some((dir, parent_project)) = pending.pop() {
-        if progress.visit().is_err() {
-            return Report::default();
+// A candidate cannot be removed if it is in a protected project or if moving
+// the whole candidate would also move a protected subdirectory.
+pub fn protected_path(path: &Path, protected: &[PathBuf]) -> bool {
+    protected
+        .iter()
+        .any(|p| path.starts_with(p) || p.starts_with(path))
+}
+
+fn protection_paths(protected: &[PathBuf]) -> Vec<PathBuf> {
+    let mut paths = protected.to_vec();
+    for p in protected {
+        if let Ok(actual) = p.canonicalize()
+            && actual != *p
+        {
+            paths.push(actual);
         }
-        let items = match fs::read_dir(&dir) {
-            Ok(items) => items,
+    }
+    paths
+}
+
+#[derive(Default)]
+struct Discovery {
+    report: Report,
+    protected: Vec<PathBuf>,
+    seen: HashSet<(u64, u64)>,
+    projects: HashMap<PathBuf, SystemTime>,
+    candidates: BTreeMap<PathBuf, (PathBuf, String, Kind)>,
+}
+
+impl Discovery {
+    fn discover(&mut self, root: PathBuf, progress: &Progress) {
+        if self.protected.iter().any(|p| root.starts_with(p)) || self.candidates.contains_key(&root)
+        {
+            return;
+        }
+        let metadata = match root.symlink_metadata() {
+            Ok(m) => m,
             Err(e) => {
-                report.skip(&dir, e);
-                continue;
+                self.report.skip(&root, e);
+                return;
             }
         };
-        let mut children = Vec::new();
-        let mut markers = HashSet::new();
-        let mut modified = UNIX_EPOCH;
-        for item in items {
-            if progress.stop.load(Relaxed) {
-                return Report::default();
+        if !self.seen.insert(identity(&metadata)) {
+            return;
+        }
+        let device = metadata.dev();
+        let mut pending = vec![(root, None::<PathBuf>)];
+        while let Some((dir, parent_project)) = pending.pop() {
+            if progress.visit().is_err() {
+                return;
             }
-            let result = item.and_then(|item| item.metadata().map(|m| (item, m)));
-            let (item, m) = match result {
-                Ok(pair) => pair,
+            let items = match fs::read_dir(&dir) {
+                Ok(items) => items,
                 Err(e) => {
-                    report.skip(&dir, e);
+                    self.report.skip(&dir, e);
                     continue;
                 }
             };
-            if m.is_symlink() {
-                continue;
-            }
-            let name = item.file_name().to_string_lossy().into_owned();
-            if MARKERS.contains(&name.as_str()) {
-                markers.insert(name.clone());
-            }
-            if m.is_dir() {
-                if Some(m.dev()) == device && seen.insert(identity(&m)) {
-                    children.push(item.path());
+            let mut children = Vec::new();
+            let mut markers = HashSet::new();
+            let mut modified = UNIX_EPOCH;
+            for item in items {
+                if progress.stop.load(Relaxed) {
+                    return;
                 }
-            } else if m.is_file() {
-                modified = modified.max(m.modified().unwrap_or(UNIX_EPOCH));
+                let result = item.and_then(|item| item.metadata().map(|m| (item, m)));
+                let (item, m) = match result {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        self.report.skip(&dir, e);
+                        continue;
+                    }
+                };
+                if m.is_symlink() {
+                    continue;
+                }
+                let name = item.file_name().to_string_lossy().into_owned();
+                if MARKERS.contains(&name.as_str()) {
+                    markers.insert(name.clone());
+                }
+                if m.is_dir() {
+                    if m.dev() == device {
+                        let child = item.path();
+                        if !self.protected.iter().any(|p| child.starts_with(p)) {
+                            children.push((child, identity(&m)));
+                        }
+                    }
+                } else if m.is_file() {
+                    modified = modified.max(m.modified().unwrap_or(UNIX_EPOCH));
+                }
             }
-        }
-        let project = if markers.is_empty() {
-            parent_project
-        } else {
-            Some(dir.clone())
-        };
-        let key = project.as_ref().unwrap_or(&dir);
-        if project.is_some() || !children.is_empty() {
-            let last = projects.entry(key.clone()).or_insert(UNIX_EPOCH);
-            *last = (*last).max(modified);
-        }
-        for child in children {
-            if progress.stop.load(Relaxed) {
-                return Report::default();
+            let project = if markers.is_empty() {
+                parent_project
+            } else {
+                Some(dir.clone())
+            };
+            let key = project.as_ref().unwrap_or(&dir);
+            if project.is_some() || !children.is_empty() {
+                let last = self.projects.entry(key.clone()).or_insert(UNIX_EPOCH);
+                *last = (*last).max(modified);
             }
-            if let Some(kind) = classify(&child, &markers) {
-                candidates.push((child, key.clone(), title(key), kind));
-            } else if !title(&child).starts_with('.') {
-                pending.push((child, project.clone()));
+            for (child, id) in children {
+                if progress.stop.load(Relaxed) {
+                    return;
+                }
+                if let Some(kind) = classify(&child, &markers) {
+                    if !protected_path(&child, &self.protected) {
+                        self.candidates
+                            .insert(child, (key.clone(), title(key), kind));
+                    }
+                } else if !title(&child).starts_with('.') && self.seen.insert(id) {
+                    pending.push((child, project.clone()));
+                }
             }
         }
     }
+}
+
+pub fn scan_many(
+    roots: &[PathBuf],
+    cache_home: Option<&Path>,
+    protected: &[PathBuf],
+    progress: &Progress,
+) -> Report {
+    let mut scan = Discovery {
+        protected: protection_paths(protected),
+        ..Default::default()
+    };
+    // Visit ancestors first, retaining project context for nested roots. An
+    // explicitly requested hidden folder or mount is still discoverable.
+    let mut canonical = BTreeSet::new();
+    for root in roots {
+        if progress.stop.load(Relaxed) {
+            return Report::default();
+        }
+        if scan.protected.iter().any(|p| root.starts_with(p)) {
+            continue;
+        }
+        match root.canonicalize() {
+            Ok(path) => {
+                canonical.insert(path);
+            }
+            Err(e) => scan.report.skip(root, e),
+        }
+    }
+    for root in canonical {
+        if progress.stop.load(Relaxed) {
+            return Report::default();
+        }
+        scan.discover(root, progress);
+    }
+
+    let Discovery {
+        mut report,
+        mut projects,
+        mut candidates,
+        protected,
+        ..
+    } = scan;
     if let Some(home) = cache_home {
         for &(rel, name) in CACHES {
             let path = home.join(rel);
-            if path.is_dir()
-                && !candidates
-                    .iter()
-                    .any(|(p, ..)| path.starts_with(p) || p.starts_with(&path))
-            {
-                candidates.push((path.clone(), path, name.into(), Kind::Package));
+            if !protected_path(&path, &protected) && path.is_dir() {
+                candidates.insert(path.clone(), (path, name.into(), Kind::Package));
             }
         }
     }
-    for (path, project, title, kind) in candidates {
+
+    // Path order groups descendants immediately after an ancestor. This also
+    // covers explicit roots inside a discovered cache or global package store.
+    let mut measured = HashSet::new();
+    for (path, (project, title, kind)) in candidates {
+        if report
+            .entries
+            .last()
+            .is_some_and(|e| path.starts_with(&e.path))
+        {
+            continue;
+        }
         if progress.stop.load(Relaxed) {
             return Report::default();
         }
@@ -367,10 +486,14 @@ pub fn scan(root: &Path, cache_home: Option<&Path>, progress: &Progress) -> Repo
         }
         match measure(&path, progress) {
             Ok(size) => {
+                if !measured.insert(size.id) {
+                    continue;
+                }
                 let active = projects.entry(project.clone()).or_insert(UNIX_EPOCH);
                 *active = (*active).max(size.modified);
                 report.entries.push(Entry {
                     tmpfs: temp_storage(&path),
+                    git: git_status(&path),
                     path,
                     project,
                     title,
@@ -379,6 +502,7 @@ pub fn scan(root: &Path, cache_home: Option<&Path>, progress: &Progress) -> Repo
                     size,
                 });
             }
+            Err(_) if progress.stop.load(Relaxed) => return Report::default(),
             Err(e) => report.skip(&path, e),
         }
     }
@@ -386,6 +510,11 @@ pub fn scan(root: &Path, cache_home: Option<&Path>, progress: &Progress) -> Repo
         entry.active = projects[&entry.project];
     }
     report
+}
+
+#[cfg(test)]
+pub fn scan(root: &Path, cache_home: Option<&Path>, progress: &Progress) -> Report {
+    scan_many(&[root.to_owned()], cache_home, &[], progress)
 }
 
 #[cfg(test)]
@@ -410,6 +539,106 @@ mod tests {
 
     fn local(root: &Path) -> Vec<Entry> {
         scan(root, None, &Progress::default()).entries
+    }
+
+    #[test]
+    fn overlapping_roots_and_global_caches_count_once() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        file(root, "a/web/node_modules/lib/node_modules/inner");
+        file(root, "a/.hidden/project/node_modules/example");
+        file(root, "b/api/Cargo.toml");
+        file(root, "b/api/target/debug/foo");
+        file(root, ".cache/pip/package/__pycache__/file");
+        symlink(root.join("a"), root.join("alias")).unwrap();
+        let roots = [
+            "a/web/node_modules/lib",
+            "a/web",
+            "a/.hidden",
+            "a",
+            "alias",
+            "a",
+            "b",
+            ".cache/pip",
+        ]
+        .map(|p| root.join(p));
+        let report = scan_many(&roots, Some(root), &[], &Progress::default());
+        assert_eq!(report.skipped, 0);
+        assert_eq!(report.entries.len(), 4);
+        let paths: HashSet<_> = report.entries.iter().map(|e| e.path.clone()).collect();
+        for expected in [
+            "a/web/node_modules",
+            "a/.hidden/project/node_modules",
+            "b/api/target",
+            ".cache/pip",
+        ] {
+            assert!(paths.contains(&root.join(expected)));
+        }
+    }
+
+    #[test]
+    fn protection_applies_to_scan_roots_global_caches_and_nested_content() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        file(root, "app/node_modules/file");
+        file(root, "app-copy/node_modules/file");
+        file(root, "web/node_modules/local/file");
+        file(root, ".cache/pip/entry");
+        symlink(root.join("app"), root.join("alias")).unwrap();
+        let protected = ["alias", "web/node_modules/local", ".cache"].map(|p| root.join(p));
+        let report = scan_many(
+            &[root.to_owned(), root.join("app")],
+            Some(root),
+            &protected,
+            &Progress::default(),
+        );
+        assert_eq!(report.entries.len(), 1);
+        assert_eq!(report.entries[0].path, root.join("app-copy/node_modules"));
+        assert_eq!(report.skipped, 0);
+    }
+
+    #[test]
+    fn protection_changes_are_enforced_before_trashing() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        file(root, "web/node_modules/local/file");
+        let entry = local(root).pop().unwrap();
+        for path in ["web", "web/node_modules", "web/node_modules/local"] {
+            assert!(
+                entry
+                    .validate_cleanup(Language::English, &[root.join(path)])
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn newly_staged_files_are_blocked_even_if_measurement_has_not_changed() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .current_dir(root)
+                    .env_clear()
+                    .env("PATH", std::env::var_os("PATH").unwrap())
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        git(&["init", "-q"]);
+        file(root, "node_modules/local/file");
+        let entry = local(root).pop().unwrap();
+        assert_eq!(entry.git, GitStatus::Untracked);
+        git(&["add", "-f", "--", "node_modules/local/file"]);
+        assert!(entry.validate(Language::English).is_ok());
+        assert!(entry.validate_cleanup(Language::English, &[]).is_err());
+        let tracked = local(root).pop().unwrap();
+        assert_eq!(tracked.git, GitStatus::Tracked);
+        git(&["rm", "-q", "--cached", "--", "node_modules/local/file"]);
+        assert!(tracked.validate_cleanup(Language::English, &[]).is_err());
     }
 
     #[test]
